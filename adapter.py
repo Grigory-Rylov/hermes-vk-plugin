@@ -1292,10 +1292,10 @@ class VKAdapter(BasePlatformAdapter):
             key = lp_data.get("key")
             ts = lp_data.get("ts")
 
-            # messages.getLongPollServer returns a relative path (api.vk.com/...);
-            # groups.getLongPollServer returns a full URL. Normalise both.
+            # VK sometimes returns a relative/protocol-less server, e.g.
+            # "/api.vk.com/gimNNN"; urllib needs a full https URL either way.
             if server and not server.startswith("http"):
-                server = "https://" + server
+                server = "https://" + server.lstrip("/")
             # Store state
             if len(self._accounts) > 1 or account_id != "default":
                 self._account_states[account_id] = {

@@ -1,6 +1,15 @@
 <!-- fullWidth: false tocVisible: false tableWrap: true -->
 # CHANGELOG
 
+## v1.6.8 (2026-11-21)
+
+### Исправлено
+
+- **LP server с ведущим слэшем**: VK отдаёт `server` вида
+  `/api.vk.com/gimNNN` (не только без `https://`, но и с ведущим `/`) —
+  конкатенация давала `https:///api.vk.com/…`. Нормализация срезает ведущие
+  слэши: `https://` + `server.lstrip("/")`.
+
 ## v1.6.7 (2026-11-21)
 
 ### Исправлено
