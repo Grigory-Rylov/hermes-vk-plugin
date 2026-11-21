@@ -1,6 +1,24 @@
 <!-- fullWidth: false tocVisible: false tableWrap: true -->
 # CHANGELOG
 
+## v1.6.6 (2026-11-21)
+
+### Исправлено
+
+- **Long Poll URL без схемы → петля реинициализации и rate limit (29)**:
+  VK начал отдавать `server` без схемы (`api.vk.com/gim…`), urllib падал с
+  `unknown url type`, каждый сбой поллинга дёргал `groups.getLongPollServer`
+  каждые ~3 с, VK протроттлил токен (error 29) — шлюз не мог подключиться
+  часами. Теперь `server` нормализуется до полного `https://` URL.
+- **Error 29 больше не фатальная ошибка авторизации**: `29 (Too many
+  requests)` — транзиентный троттлинг, а не сломанный токен; он убран из
+  `AUTH_FATAL_ERROR_CODES` (шлюз больше не выходит с `exit 78/CONFIG` после
+  всплеска), обработка — один повтор на вызове + backoff 80–120 с на уровне
+  init-цикла. Фатальными остались 5/27/28 (`retryable=False`).
+- **Спам `messages.setActivity` error 10**: community-токен стабильно
+  получает error 10 на typing; после первого отказа typing отключается для
+  чата на 15 минут вместо бесконечных повторов.
+
 ## v1.6.5 (2026-10-31)
 
 ### Добавлено

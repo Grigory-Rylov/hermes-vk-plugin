@@ -60,8 +60,9 @@ LONG_RECOVERY_DELAY = 300  # Delay in long-recovery mode (5 min)
 
 # VK API error codes that mean the token or group access is broken, not the
 # transport: 5 authorization failed, 15 access denied, 17 user deactivated,
-# 19 http authorization required, 27/28/29 token key/validation failures.
-AUTH_FATAL_ERROR_CODES = frozenset({5, 15, 17, 19, 27, 28, 29})
+# 19 http authorization required, 27/28 token key/validation failures.
+# 6/29 are rate limits (transient), deliberately not fatal.
+AUTH_FATAL_ERROR_CODES = frozenset({5, 15, 17, 19, 27, 28})
 
 
 class VKAdapter(BasePlatformAdapter):
@@ -897,9 +898,21 @@ class VKAdapter(BasePlatformAdapter):
         try:
             # Bypass the global API limiter: typing is time-sensitive and the
             # per-peer throttle above already prevents floods.
+            # VK answers error 10 (Internal server error) for every
+            # messages.setActivity made with a community token. Suppress it:
+            # after the first failure per chat, stop retrying typing there.
+            if time.monotonic() < getattr(self, "_typing_broken_until", {}).get(chat_id, 0.0):
+                return
             result = await self._vk_api_call_with_token(
                 "messages.setActivity", params, token=self._token
             )
+            if isinstance(result, dict) and isinstance(result.get("error"), dict) \
+                    and result["error"].get("error_code") == 10:
+                self._typing_broken_until = getattr(self, "_typing_broken_until", {})
+                self._typing_broken_until[chat_id] = time.monotonic() + 900
+                logger.info("[VK] typing unsupported for chat_id=%s "
+                            "(setActivity error 10): disabled for 15 min", chat_id)
+                return
             logger.info("[VK] send_typing RESULT for chat_id=%s: %s", chat_id, result)
         except Exception as e:
             logger.error("[VK] send_typing ERROR for chat_id=%s: %s", chat_id, e)
@@ -1245,7 +1258,10 @@ class VKAdapter(BasePlatformAdapter):
                 return False
             group_id = groups[0].get("id")
 
-            # Step 2: get Long Poll server
+            # Step 2: get Long Poll server. Community endpoint —
+            # groups.getLongPollServer returns a full https URL and community
+            # events (message_new as objects). messages.getLongPollServer is
+            # the user long-poll: scheme-less server, event lists — wrong here.
             lp_result = await self._vk_api_call_with_token(
                 "groups.getLongPollServer",
                 {"group_id": group_id},
@@ -1265,6 +1281,10 @@ class VKAdapter(BasePlatformAdapter):
             key = lp_data.get("key")
             ts = lp_data.get("ts")
 
+            # messages.getLongPollServer returns a relative path (api.vk.com/...);
+            # groups.getLongPollServer returns a full URL. Normalise both.
+            if server and not server.startswith("http"):
+                server = "https://" + server
             # Store state
             if len(self._accounts) > 1 or account_id != "default":
                 self._account_states[account_id] = {
@@ -2018,6 +2038,7 @@ class VKAdapter(BasePlatformAdapter):
         params: Dict[str, Any],
         *,
         token: str,
+        retry: bool = False,
     ) -> Optional[Dict[str, Any]]:
         """Make a VK API call with a specific token.
 
@@ -2053,24 +2074,39 @@ class VKAdapter(BasePlatformAdapter):
                 error_code = error.get("error_code")
                 error_msg = error.get("error_msg", "")
 
-                # Token expired / invalid — fatal
-                if error_code in (5, 27, 28, 29):
+                # Token expired / invalid — fatal.
+                # 29 (Too many requests) is NOT auth: it is a transient throttle,
+                # handled as rate limit below; making it fatal killed the platform
+                # permanently after any burst of 429-ish responses.
+                if error_code in (5, 27, 28):
                     logger.error("[VK] Auth error (%d): %s", error_code, error_msg)
                     self._set_fatal_error(
                         f"auth_error_{error_code}",
                         f"VK API auth error: {error_msg}",
-                        retryable=(error_code == 6),  # Only rate-limit is retryable
+                        retryable=False,
                     )
                     return data
 
-                # Rate limit
+                # Rate limit: 6 = requests throttled (clears in seconds);
+                # 29 = too many requests — the penalty stays hot while we keep
+                # hammering the method at short intervals, so retry at most once
+                # here and leave real cooling to the caller-level init loop
+                # (80-120 s backoff).
                 if error_code == 6:
-                    logger.warning("[VK] Rate limited, retrying...")
+                    logger.warning("[VK] Rate limited (6) on %s, retrying in 1s", method)
                     await asyncio.sleep(1)
-                    return await self._vk_api_call(method, params)
+                    return await self._vk_api_call_with_token(method, params, token=token)
+
+                if error_code == 29:
+                    logger.warning("[VK] Rate limited (29) on %s", method)
+                    if not retry:
+                        return await self._vk_api_call_with_token(
+                            method, params, token=token, retry=True
+                        )
+                    return data
 
                 logger.warning(
-                    "[VK] API error %d: %s", error_code, error_msg
+                    "[VK] API error %d on %s: %s", error_code, method, error_msg
                 )
 
             return data
