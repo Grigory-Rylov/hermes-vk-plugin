@@ -57,6 +57,7 @@ MAX_INIT_RETRIES = 10  # Max retries with backoff before long-recovery mode
 INIT_RETRY_BASE = 5    # Base delay for exponential backoff (seconds)
 INIT_RETRY_MAX = 120   # Max delay between init retries (seconds)
 LONG_RECOVERY_DELAY = 300  # Delay in long-recovery mode (5 min)
+RECOVERY_ESCALATE_MAX = 3600  # Cap for escalated long-recovery delay (60 min)
 
 # VK API error codes that mean the token or group access is broken, not the
 # transport: 5 authorization failed, 15 access denied, 17 user deactivated,
@@ -1169,6 +1170,16 @@ class VKAdapter(BasePlatformAdapter):
         """Exponential backoff delay for init retries."""
         return min(INIT_RETRY_BASE * (2 ** (attempt - 1)), INIT_RETRY_MAX)
 
+    @staticmethod
+    def _calc_recovery_delay(attempt: int) -> int:
+        """Long-recovery delay, doubling per failed cycle up to a cap. A flat
+        5-min cadence kept VK's anti-abuse penalty permanently hot: the
+        throttle only cools while the method is left alone."""
+        return min(
+            LONG_RECOVERY_DELAY * (2 ** max(0, attempt - MAX_INIT_RETRIES - 1)),
+            RECOVERY_ESCALATE_MAX,
+        )
+
     async def _notify_user(self, level: str, title: str, message: str) -> None:
         """Send notification to user via Telegram (+ VK if level is info/recovery).
 
@@ -1368,12 +1379,13 @@ class VKAdapter(BasePlatformAdapter):
                             f"Long Poll недоступен ({e}). Пытаюсь восстановить."
                         )
                     if init_retries > MAX_INIT_RETRIES:
+                        delay = self._calc_recovery_delay(init_retries)
                         await self._notify_user(
                             "error", f"Watchdog: long-recovery ({account_id})",
                             f"Не удалось переподключиться после {MAX_INIT_RETRIES} попыток. "
-                            f"Проверка каждые {LONG_RECOVERY_DELAY}с."
+                            f"Проверка каждые {delay}с."
                         )
-                        await asyncio.sleep(LONG_RECOVERY_DELAY)
+                        await asyncio.sleep(delay)
                         await self._init_longpoll(account_id=account_id)
                         continue
                     delay = self._calc_init_delay(init_retries)
@@ -1460,16 +1472,17 @@ class VKAdapter(BasePlatformAdapter):
 
                     if init_retries > MAX_INIT_RETRIES:
                         # Never give up — switch to long-recovery mode
+                        delay = self._calc_recovery_delay(init_retries)
                         await self._notify_user(
                             "error", "Watchdog: long-recovery mode",
                             f"Не удалось переподключиться после {MAX_INIT_RETRIES} попыток. "
-                            f"Проверка каждые {LONG_RECOVERY_DELAY}с."
+                            f"Проверка каждые {delay}с."
                         )
                         logger.warning(
                             "[VK] Long recovery mode: retrying every %ds...",
-                            LONG_RECOVERY_DELAY,
+                            delay,
                         )
-                        await asyncio.sleep(LONG_RECOVERY_DELAY)
+                        await asyncio.sleep(delay)
                         await self._init_longpoll()
                         continue
 
