@@ -212,6 +212,19 @@ class VKAdapter(BasePlatformAdapter):
         # Last /sessions switch card: chat_id -> message_id (the press retires it).
         self._sessions_cards: Dict[str, str] = {}
 
+        # Persistent reply keyboard (below the input field), attached to plain
+        # bot replies. Config: extra.replyKeyboard = ["/sessions", "/help", ...];
+        # [] disables. Buttons are plain text actions — the press arrives as a
+        # normal command message, so no payload interception is needed.
+        self._reply_kb_json: Optional[str] = None
+        kb_cmds = extra.get("replyKeyboard", ["/sessions", "/help"])
+        if isinstance(kb_cmds, list) and kb_cmds:
+            rkb = VKKeyboard(one_time=False, inline=False)
+            for cmd in kb_cmds[:10]:
+                rkb.add_button(str(cmd)[:40], color="secondary", action_type="text")
+                rkb.row()
+            self._reply_kb_json = rkb.build()
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -959,6 +972,10 @@ class VKAdapter(BasePlatformAdapter):
                 params["keyboard"] = json.dumps(keyboard, ensure_ascii=False)
             else:
                 params["keyboard"] = str(keyboard)
+        elif self._reply_kb_json and plain_text:
+            # Plain reply with no card of its own: attach the default reply
+            # keyboard so the quick buttons stay under the input field.
+            params["keyboard"] = self._reply_kb_json
 
         async with self._limiters.send:
             try:
