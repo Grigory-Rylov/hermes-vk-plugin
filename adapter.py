@@ -209,6 +209,9 @@ class VKAdapter(BasePlatformAdapter):
         # so the card to retire is looked up here rather than taken from the event.
         self._approval_cards: Dict[str, str] = {}
 
+        # Last /sessions switch card: chat_id -> message_id (the press retires it).
+        self._sessions_cards: Dict[str, str] = {}
+
     # ------------------------------------------------------------------
     # Lifecycle
     # ------------------------------------------------------------------
@@ -725,6 +728,123 @@ class VKAdapter(BasePlatformAdapter):
             })
         except Exception as e:
             logger.debug("[VK] approval card edit failed: %s", e)
+
+    # ------------------------------------------------------------------
+    # /sessions switch keyboard
+    # ------------------------------------------------------------------
+
+    _SESSIONS_TAG = "hermes_sessions"
+    _SESSIONS_CARD_LIMIT = 5  # inline keyboards allow 6 rows; keep one for headroom
+
+    @staticmethod
+    def _is_bare_sessions(text: str) -> bool:
+        parts = (text or "").strip().split()
+        return bool(parts) and parts[0].lower() == "/sessions" and (
+            len(parts) == 1 or parts[1].lower() in {"list", "ls", "browse"}
+        )
+
+    def _parse_sessions_payload(self, payload_raw) -> Optional[dict]:
+        try:
+            payload = json.loads(payload_raw) if isinstance(payload_raw, str) else payload_raw
+        except (json.JSONDecodeError, TypeError):
+            return None
+        if not isinstance(payload, dict):
+            return None
+        data = payload.get(self._SESSIONS_TAG)
+        if isinstance(data, dict) and data.get("id"):
+            return data
+        return None
+
+    async def _send_sessions_keyboard(self, event) -> bool:
+        """Render /sessions as an inline switch keyboard (omp-gateway style).
+
+        Returns True when the card was sent (caller must swallow the message);
+        False on any shortfall — the caller then forwards the command to the
+        gateway so the plain-text listing still answers.
+        """
+        runner = getattr(self, "gateway_runner", None)
+        db = getattr(runner, "_session_db", None)
+        if runner is None or db is None:
+            return False
+        try:
+            source = event.source
+            norm = getattr(runner, "_normalize_source_for_session_key", None)
+            if norm:
+                normalized = norm(source)
+                if asyncio.iscoroutine(normalized):
+                    normalized = await normalized
+                source = normalized
+            session_key = runner._session_key_for_source(source)
+            current = await runner.async_session_store.get_or_create_session(source)
+            from hermes_cli.session_listing import query_session_listing
+            rows = await asyncio.to_thread(
+                query_session_listing, getattr(db, "_db", db),
+                source=getattr(getattr(source, "platform", None), "value", None),
+                session_key=session_key,
+                current_session_id=current.session_id, include_current_session=True,
+                include_all_sources=False, include_unnamed=True, search_query=None,
+                limit=max(8, 4 * (self._SESSIONS_CARD_LIMIT + 1)),
+                exclude_sources=["tool"])
+            visible = getattr(runner, "_resume_row_visible", None)
+            if visible:
+                rows = [r for r in rows if await visible(source, r, allow_all=False)]
+            rows = rows[: self._SESSIONS_CARD_LIMIT]
+        except Exception as e:
+            logger.warning("[VK] /sessions listing failed: %s", e)
+            return False
+        if not rows:
+            return False
+        owner = str(getattr(source, "user_id", None) or getattr(source, "chat_id", "") or "")
+        kb = VKKeyboard(inline=True)
+        lines = ["📋 **Сессии** — кнопка переключает чат на сессию:", ""]
+        for idx, row in enumerate(rows, start=1):
+            sid = str(row.get("id") or "")
+            title = str(row.get("title") or "").strip() or (str(row.get("preview") or "")[:28]).strip() or sid[:20] or "—"
+            is_cur = bool(row.get("is_current_session"))
+            label = (f"▶ {title}" if is_cur else title)[:40]
+            kb.add_button(label, payload=json.dumps(
+                {self._SESSIONS_TAG: {"id": sid, "u": owner, "t": title[:40]}},
+                ensure_ascii=False), color="primary" if is_cur else "secondary",
+                action_type="text")
+            kb.row()
+            when = str(row.get("last_active") or row.get("updated_at") or "")[:16]
+            cwd = str(row.get("cwd") or "").strip()
+            preview = str(row.get("preview") or "").replace("\n", " ")[:60]
+            desc = " · ".join(p for p in (
+                sid[:22], when, f"путь: {cwd}" if cwd else "", f"«{preview}»" if preview else "") if p)
+            lines.append(f"{idx}. {'▶ ' if is_cur else ''}**{title}** — {desc}")
+        text = "\n".join(lines)
+        result = await self.send_keyboard(str(getattr(event.source, "chat_id", "")), text, kb)
+        if not (result.success and result.message_id):
+            logger.info("[VK] sessions keyboard send failed (%s); falling back to gateway text",
+                        getattr(result, "error", None))
+            return False
+        self._sessions_cards[str(getattr(event.source, "chat_id", ""))] = result.message_id
+        logger.info("[VK] /sessions keyboard sent (msg_id=%s sessions=%d)",
+                    result.message_id, len(rows))
+        return True
+
+    async def _resolve_sessions_click(self, data: dict, obj: dict, peer_id, user_id) -> None:
+        """A session button press: retire the card and hand /resume to the gateway."""
+        sid = str(data.get("id"))
+        if expected := str(data.get("u") or ""):
+            if str(user_id or "") != expected:
+                logger.warning("[VK] Rejected session click from user %s (owner %s)", user_id, expected)
+                return
+        card_id = self._sessions_cards.pop(str(peer_id), None)
+        title = str(data.get("t") or "")[:40]
+        if card_id:
+            await self._retire_approval_card(str(peer_id), str(card_id),
+                                             f"♻️ Переключаюсь на сессию «{title}»…")
+        chat_type = "group" if int(peer_id) > 2000000000 else "dm"
+        source = self.build_source(chat_id=str(peer_id), chat_type=chat_type,
+                                   user_id=str(user_id) if user_id else None)
+        synth = MessageEvent(text=f"/resume {sid}",
+                             message_type=MessageType.TEXT, source=source,
+                             message_id=str(obj.get("id") or ""))
+        logger.info("[VK] Session button → /resume %s (chat=%s user=%s)",
+                    sid, peer_id, user_id)
+        await self.handle_message(synth)
 
     # ------------------------------------------------------------------
     # Progress-lane routing
@@ -1639,6 +1759,12 @@ class VKAdapter(BasePlatformAdapter):
             await self._resolve_approval_click(approval, message, None, peer_id, user_id)
             return
 
+        # Session-switch card press: retires the card and synthesizes /resume.
+        session_pick = self._parse_sessions_payload(message.get("payload"))
+        if session_pick:
+            await self._resolve_sessions_click(session_pick, message, peer_id, user_id)
+            return
+
         callback_data = parse_callback_payload(message)
         if callback_data:
             # Treat keyboard callback as a command-like message
@@ -1798,6 +1924,15 @@ class VKAdapter(BasePlatformAdapter):
                     "[VK] Group message rejected for user %s: %s", user_id, reason
                 )
                 return
+
+        # Bare `/sessions` (or `/sessions list`): answer with the inline switch
+        # keyboard here; any failure falls through to the gateway's text listing.
+        if self._is_bare_sessions(text):
+            try:
+                if await self._send_sessions_keyboard(event):
+                    return
+            except Exception as e:
+                logger.warning("[VK] /sessions keyboard failed: %s", e)
 
         await self.handle_message(event)
 
