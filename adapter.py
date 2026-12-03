@@ -749,6 +749,42 @@ class VKAdapter(BasePlatformAdapter):
     _SESSIONS_TAG = "hermes_sessions"
     _SESSIONS_CARD_LIMIT = 5  # inline keyboards allow 6 rows; keep one for headroom
 
+    # VK auto-prefixes group-chat messages sent via reply keyboards with a
+    # mention of the bot, e.g. "[club243555299|@club243555299] /sessions".
+    # Slash-command routing must not see that prefix. Only the bot's OWN
+    # mention tokens are stripped; mentions of other users are left intact.
+    _LEAD_TOKEN_RE = re.compile(r"^\s*(\[[^\]\n|]*\|[^\]\n]*\]|@[\w.]+)\s*,?\s*")
+
+    def _is_self_mention(self, token: str) -> bool:
+        gid = str(self._group_id) if self._group_id else ""
+        low = token.lower()
+        if gid and ("club" + gid) in low:
+            return True
+        name = (self._bot_name or "").lower()
+        if name and name in low:
+            return True
+        # Bare "@club<id>"/"@public<id>" form without brackets.
+        if low.startswith("@") and gid and low.lstrip("@").startswith("club" + gid):
+            return True
+        return False
+
+    def _strip_bot_mention(self, text: str) -> str:
+        """Remove leading bot-mention tokens VK prepends to keyboard presses."""
+        if not text:
+            return text
+        out = text
+        for _ in range(3):
+            m = self._LEAD_TOKEN_RE.match(out)
+            if not m or not self._is_self_mention(m.group(1)):
+                break
+            out = out[m.end():]
+        # Also drop a leading plain-text mention like "BotName /sessions".
+        name = (self._bot_name or "").lower()
+        if name:
+            if out.lower().lstrip().startswith(name):
+                out = out.lstrip()[len(name):]
+        return out.lstrip()
+
     @staticmethod
     def _is_bare_sessions(text: str) -> bool:
         parts = (text or "").strip().split()
@@ -1790,6 +1826,13 @@ class VKAdapter(BasePlatformAdapter):
             # Store the raw callback data
             message["_callback_data"] = callback_data
 
+        # Reply-keyboard button presses in group chats arrive with the bot
+        # mention auto-prefixed by VK ("[club123|@club123] /sessions"). Strip
+        # leading bot-mention tokens so slash commands parse; keep the original
+        # text for the requireMention policy check.
+        raw_text = text
+        text = self._strip_bot_mention(text)
+
         # Determine chat type
         chat_type = "group" if peer_id > 2000000000 else "dm"
 
@@ -1933,7 +1976,7 @@ class VKAdapter(BasePlatformAdapter):
                 group_policy=self._group_policy,
                 group_allow_from=self._group_allow_from,
                 require_mention=self._require_mention,
-                message_text=text,
+                message_text=raw_text,
                 bot_name=self._bot_name,
             )
             if not allowed:
