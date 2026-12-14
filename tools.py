@@ -10,6 +10,7 @@ fields (file, title) — extra fields make VK reject with "file is undefined".
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
 import os
@@ -20,6 +21,19 @@ logger = logging.getLogger(__name__)
 
 VK_API_URL = "https://api.vk.com/method/"
 VK_API_VERSION = "5.199"
+
+# VK's upload/CDN endpoints intermittently answer HTTP 500 with an HTML error
+# page instead of JSON. Retry such failures with progressive backoff: 2, 4, 8,
+# 16, 32 s (5 attempts total). 4xx responses are NOT retried — they are
+# deterministic (wrong token, blocked extension, missing peer).
+RETRY_ATTEMPTS = 5
+RETRY_BASE_DELAY = 2.0
+
+
+def _retry_delay(attempt: int) -> float:
+    """Backoff before the next attempt (attempt is 1-based, already failed)."""
+    return RETRY_BASE_DELAY * (2 ** (attempt - 1))
+
 
 # Extensions VK renders as a playable voice bubble (mirrors mcp-vk-files isAudioFile).
 _AUDIO_EXTS = {".mp3", ".ogg", ".m4a", ".aac", ".wav", ".flac", ".opus"}
@@ -70,6 +84,55 @@ def _safe_upload_name(filename: str) -> str:
     return base + ".txt" if ext in _BLOCKED_EXTS else base
 
 
+class _RetryableHTTP(Exception):
+    """A transient failure worth another attempt (5xx, HTML body, transport)."""
+
+
+class _FatalHTTP(Exception):
+    """A deterministic HTTP failure (4xx) — retrying cannot help."""
+
+
+async def _request_with_retry(client, method: str, url: str, **kwargs):
+    """Issue one HTTP request, retrying transient failures with backoff.
+
+    Retries on: transport errors, any 5xx status, and a 2xx response whose body
+    is not JSON (VK's upload hosts serve an HTML error page while returning 500
+    or, occasionally, 200). A 4xx is raised immediately — retrying cannot help.
+    Returns (response, parsed_json_or_None).
+    """
+    import httpx
+
+    last_err: Exception | None = None
+    for attempt in range(1, RETRY_ATTEMPTS + 1):
+        try:
+            r = await client.request(method, url, **kwargs)
+            if r.status_code >= 500:
+                raise _RetryableHTTP(
+                    f"HTTP {r.status_code}: {r.text[:200]}")
+            try:
+                return r, r.json()
+            except ValueError:
+                if r.status_code >= 400:
+                    raise _FatalHTTP(f"HTTP {r.status_code}: {r.text[:200]}")
+                # 2xx with an HTML/plain body is still transient for VK hosts.
+                raise _RetryableHTTP(f"non-JSON body (HTTP {r.status_code}): {r.text[:200]}")
+        except httpx.HTTPError as e:
+            last_err = e
+        except _RetryableHTTP as e:
+            last_err = e
+        if last_err is None:
+            continue
+        if attempt == RETRY_ATTEMPTS:
+            break
+        delay = _retry_delay(attempt)
+        logger.warning(
+            "[vk-files] %s %s failed (attempt %d/%d): %s — retrying in %.0fs",
+            method, url.rsplit("/", 1)[-1], attempt, RETRY_ATTEMPTS, last_err, delay)
+        await asyncio.sleep(delay)
+    raise _RetryableHTTP(
+        f"{method} {url.rsplit('/', 1)[-1]} failed after {RETRY_ATTEMPTS} attempts: {last_err}")
+
+
 def _error(msg: str) -> str:
     return json.dumps({"ok": False, "error": msg}, ensure_ascii=False)
 
@@ -115,33 +178,37 @@ async def vk_send_file(args: dict | None = None, **_: Any) -> str:
     try:
         async with httpx.AsyncClient(timeout=60.0) as client:
             # 1. Upload server for this peer
-            r = await client.get(VK_API_URL + "docs.getMessagesUploadServer", params={
-                "access_token": token, "v": VK_API_VERSION,
-                "peer_id": chat_id, "type": doc_type,
-            })
-            data = r.json()
+            _, data = await _request_with_retry(
+                client, "GET", VK_API_URL + "docs.getMessagesUploadServer",
+                params={"access_token": token, "v": VK_API_VERSION,
+                        "peer_id": chat_id, "type": doc_type})
+            if data is None:
+                return _error("getMessagesUploadServer returned a non-JSON body")
             if "error" in data:
                 return _error(f"getMessagesUploadServer: {data['error'].get('error_msg', data['error'])}")
             upload_url = data.get("response", {}).get("upload_url", "")
             if not upload_url:
                 return _error("getMessagesUploadServer returned no upload_url")
 
-            # 2. Multipart upload
+            # 2. Multipart upload — the step that intermittently 500s.
+            #    Re-open the file on every attempt: a retried stream would be
+            #    positioned at EOF and upload zero bytes.
             with open(file_path, "rb") as f:
-                r = await client.post(upload_url, files={"file": (upload_name, f)})
-            try:
-                upload_data = r.json()
-            except ValueError:
-                return _error(f"upload server returned non-JSON (HTTP {r.status_code}): {r.text[:200]}")
+                _, upload_data = await _request_with_retry(
+                    client, "POST", upload_url,
+                    files={"file": (upload_name, f.read())})
+            if upload_data is None:
+                return _error("upload server returned a non-JSON body")
             if "error" in upload_data or "file" not in upload_data:
                 return _error(f"upload failed: {json.dumps(upload_data, ensure_ascii=False)[:300]}")
 
             # 3. docs.save — ONLY file+title (extra fields => "file is undefined")
-            r = await client.post(VK_API_URL + "docs.save", data={
-                "access_token": token, "v": VK_API_VERSION,
-                "file": upload_data["file"], "title": upload_name,
-            })
-            data = r.json()
+            _, data = await _request_with_retry(
+                client, "POST", VK_API_URL + "docs.save",
+                data={"access_token": token, "v": VK_API_VERSION,
+                      "file": upload_data["file"], "title": upload_name})
+            if data is None:
+                return _error("docs.save returned a non-JSON body")
             if "error" in data:
                 return _error(f"docs.save: {data['error'].get('error_msg', data['error'])}")
             doc = data.get("response", {})
@@ -166,13 +233,19 @@ async def vk_send_file(args: dict | None = None, **_: Any) -> str:
             }
             if caption:
                 params["message"] = caption[:4000]
-            r = await client.post(VK_API_URL + "messages.send", data=params)
-            data = r.json()
+            _, data = await _request_with_retry(
+                client, "POST", VK_API_URL + "messages.send", data=params)
+            if data is None:
+                return _error("messages.send returned a non-JSON body")
             if "error" in data:
                 return _error(f"messages.send: {data['error'].get('error_msg', data['error'])}")
             msg_id = str(data.get("response", ""))
             logger.info("[vk-files] sent %s to peer %s (msg %s)", doc_type, chat_id, msg_id)
             return _success(chat_id, msg_id, doc_type, upload_name)
+    except _RetryableHTTP as e:
+        return _error(str(e))
+    except _FatalHTTP as e:
+        return _error(str(e))
     except httpx.HTTPError as e:
         return _error(f"HTTP error: {e}")
     except Exception as e:  # noqa: BLE001
