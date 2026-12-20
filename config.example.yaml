@@ -15,6 +15,10 @@
   # Пусто/отсутствует — весь вывод в основной чат.
   # progressChatId: "2000000002"
 
+  # Закреплять последнее сообщение-задачу пользователя в чате (messages.pin);
+  # /new, /reset, /resume снимают закрепление. По умолчанию true.
+  # pinTaskMessage: false
+
 # === Multi-account ===
 # vk:
 #   api_version: "5.199"

@@ -212,6 +212,13 @@ class VKAdapter(BasePlatformAdapter):
         # Last /sessions switch card: chat_id -> message_id (the press retires it).
         self._sessions_cards: Dict[str, str] = {}
 
+        # Task pinning: the user's latest task message is pinned in the chat
+        # (messages.pin) so it stays visible in the chat header; a session
+        # reset (/new, /reset) or switch (/resume, /sessions card) unpins it.
+        # extra.pinTaskMessage=false disables the feature.
+        self._pin_task_enabled = str(extra.get("pinTaskMessage", True)).lower() not in ("false", "0", "no", "")
+        self._pinned_cmids: Dict[str, int] = {}
+
         # Persistent reply keyboard (below the input field), attached to plain
         # bot replies. Config: extra.replyKeyboard = ["/sessions", "/help", ...];
         # [] disables. Buttons are plain text actions — the press arrives as a
@@ -893,7 +900,68 @@ class VKAdapter(BasePlatformAdapter):
                              message_id=str(obj.get("id") or ""))
         logger.info("[VK] Session button → /resume %s (chat=%s user=%s)",
                     sid, peer_id, user_id)
+        await self._unpin_task_message(peer_id)
         await self.handle_message(synth)
+
+    # ------------------------------------------------------------------
+    # Task pinning: pin the user's latest task message in the chat
+    # ------------------------------------------------------------------
+
+    _RESET_COMMANDS = frozenset({"/new", "/reset"})
+    _SWITCH_COMMANDS = frozenset({"/resume"})
+
+    @staticmethod
+    def _first_command_token(text: str) -> str:
+        stripped = (text or "").strip()
+        if not stripped.startswith("/"):
+            return ""
+        return stripped.split(None, 1)[0].lower()
+
+    async def _pin_task_message(self, peer_id, cmid) -> None:
+        """Pin the user's task message in the chat (best-effort).
+
+        VK keeps one pinned message per chat, so pinning the next task
+        replaces the previous one; a repeated pin of the same cmid is skipped.
+        """
+        if not self._pin_task_enabled or not cmid:
+            return
+        chat_id = str(peer_id)
+        if self._pinned_cmids.get(chat_id) == cmid:
+            return
+        result = await self._vk_api_call("messages.pin", {
+            "peer_id": peer_id,
+            "conversation_message_id": cmid,
+        })
+        if result and "error" not in result:
+            self._pinned_cmids[chat_id] = cmid
+            logger.info("[VK] pinned task message cmid=%s in chat %s", cmid, peer_id)
+        else:
+            logger.warning("[VK] pin failed cmid=%s peer=%s: %s",
+                           cmid, peer_id, (result or {}).get("error"))
+
+    async def _unpin_task_message(self, peer_id) -> None:
+        """Unpin the chat's task message on session reset/switch (best-effort).
+
+        messages.unpin takes only peer_id and is idempotent (returns 1 even
+        when nothing is pinned), so it is safe to call after a gateway restart
+        when the in-memory cmid map is empty.
+        """
+        if not self._pin_task_enabled:
+            return
+        result = await self._vk_api_call("messages.unpin", {"peer_id": peer_id})
+        self._pinned_cmids.pop(str(peer_id), None)
+        if result and "error" in result:
+            logger.warning("[VK] unpin failed peer=%s: %s", peer_id, result.get("error"))
+
+    async def _update_task_pin(self, text: str, peer_id, cmid) -> None:
+        """Route one incoming user message: pin a task text, unpin on reset/switch."""
+        token = self._first_command_token(text)
+        if token in self._RESET_COMMANDS or token in self._SWITCH_COMMANDS:
+            await self._unpin_task_message(peer_id)
+            return
+        if token:
+            return
+        await self._pin_task_message(peer_id, cmid)
 
     # ------------------------------------------------------------------
     # Progress-lane routing
@@ -1993,6 +2061,13 @@ class VKAdapter(BasePlatformAdapter):
                     return
             except Exception as e:
                 logger.warning("[VK] /sessions keyboard failed: %s", e)
+
+        # Pin the user's task message in the chat; /new, /reset and /resume
+        # unpin it (session reset/switch).
+        try:
+            await self._update_task_pin(text, peer_id, message.get("conversation_message_id"))
+        except Exception as e:
+            logger.warning("[VK] task pin update failed: %s", e)
 
         await self.handle_message(event)
 
